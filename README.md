@@ -3,12 +3,10 @@
 Z-Library 桌面客户端（Windows / Python / Tkinter）：账号登录 → 查额度 → 搜书 → 并发下载，
 另有「识别书籍」窗口，可把**图片或文字**交给任意 OpenAI 兼容大模型抽出书名，再批量检索。
 
-> A Windows desktop client for Z-Library: login, quota, search, concurrent downloads,
-> plus an OCR/LLM-assisted "recognize books from images or text → batch search" window.
-> Tkinter UI, `requests` only at the network layer, ships as a PyInstaller executable.
+> 一个面向 Z-Library 的 Windows 桌面客户端：支持登录、配额、搜索、并发下载，另有一个由 OCR/LLM 辅助的“从图片或文本识别书籍 → 批量搜索”窗口。界面使用 Tkinter，网络层仅使用 requests，并以 PyInstaller 可执行文件形式发布。
 
-![主界面]("D:\Users\12576\Desktop\image.png")
-
+主界面
+<img width="1122" height="839" alt="image" src="https://github.com/user-attachments/assets/aa708818-f419-4df8-b523-8c631c3d6351" />
 ## 功能一览
 
 - **两种登录**：邮箱+密码，或浏览器 Cookie 里的 `remix_userid`/`remix_userkey`（也可整串粘贴，含 `cf_clearance`）
