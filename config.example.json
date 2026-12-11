@@ -1,0 +1,21 @@
+{
+  "_comment": "把本文件复制为 config.json 再填写。config.json 已在 .gitignore 中，不会被提交。",
+  "email": "your-email@example.com",
+  "password": "",
+  "remember": true,
+  "domain": "",
+  "proxy": "",
+  "save_dir": "",
+  "last_query": "",
+  "lang_label": "不限",
+  "ext_label": "不限",
+  "limit": 100,
+  "auto_open_folder": true,
+  "extra_cookies": {},
+  "remix_userid": "",
+  "remix_userkey": "",
+  "api_key": "",
+  "api_base": "https://api.deepseek.com",
+  "api_model": "deepseek-flash",
+  "dl_threads": 2
+}

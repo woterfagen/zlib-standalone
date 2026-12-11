@@ -1,0 +1,34 @@
+# ---- 本地配置与数据（含账号、API Key、下载记录，绝对不要提交）----
+config.json
+pending.json
+logs/
+downloads/
+下载/
+zlib-covers/
+
+# ---- 构建产物 ----
+ZlibStandalone/
+dist/
+dist_dir/
+dist_share/
+build/
+build_dir/
+*.spec
+.pylibs/
+.pythonlibs/
+
+# PyInstaller / 测试残留
+_MEI*/
+_one/
+_rt/
+_rt2/
+__pycache__/
+*.py[cod]
+*.part
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
