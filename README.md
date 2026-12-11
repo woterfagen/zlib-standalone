@@ -7,7 +7,7 @@ Z-Library 桌面客户端（Windows / Python / Tkinter）：账号登录 → 查
 > plus an OCR/LLM-assisted "recognize books from images or text → batch search" window.
 > Tkinter UI, `requests` only at the network layer, ships as a PyInstaller executable.
 
-![主界面](docs/screenshot-main.png)
+![主界面]("D:\Users\12576\Desktop\image.png")
 
 ## 功能一览
 
