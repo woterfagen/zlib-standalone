@@ -1,4 +1,4 @@
-# Z-Library 独立客户端
+﻿# Z-Library 独立客户端
 
 Z-Library 桌面客户端（Windows / Python / Tkinter）：账号登录 → 查额度 → 搜书 → 并发下载，
 另有「识别书籍」窗口，可把**图片或文字**交给任意 OpenAI 兼容大模型抽出书名，再批量检索。
@@ -38,8 +38,7 @@ powershell -ExecutionPolicy Bypass -File .uild_exe.ps1 -Mode onedir
 # 产物：dist_dir\ZlibStandalone\ZlibStandalone.exe
 ```
 
-推 tag（如 `v2.0`）时 GitHub Actions 会自动构建并把 exe 作为 artifact 上传，见
-`.github/workflows/build.yml`。
+推 tag（如 `v2.0`）时可用 GitHub Actions 自动构建 exe 并上传 artifact。工作流模板在 `docs/github-actions-build.yml`：在仓库里新建 `.github/workflows/build.yml` 把内容粘进去即可（网页上传即可，不需要额外权限）。
 
 ## 项目结构
 
