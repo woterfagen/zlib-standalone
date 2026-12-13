@@ -45,7 +45,9 @@ Z-Library 桌面客户端（Windows / Python / Tkinter）：账号登录 → 查
 
 不想装 Python 的话，直接下载现成程序：
 
-**[⬇ zlib-standalone-v2.0-win64.zip](https://github.com/woterfagen/zlib-standalone/releases/latest)**（约 22 MB）
+**[⬇ 下载最新版（Windows x64）](https://github.com/woterfagen/zlib-standalone/releases/latest)**（约 22 MB）
+
+当前最新是 **v2.1**（`zlib-standalone-v2.1-win64.zip`）；以后版本更新看 [Releases](https://github.com/woterfagen/zlib-standalone/releases) 列表，这个按钮永远指向最新一版。
 
 解压后双击 `ZlibStandalone.exe`。程序未签名，Windows 首次运行会提示「未知发布者」，
 点「更多信息 → 仍要运行」即可。首次启动是空账号，填自己的 Z-Library 邮箱密码（或粘贴浏览器 Cookie）。
@@ -80,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File .uild_exe.ps1 -Mode onedir
 
 
 
-推 tag（如 `v2.0`）时可用 GitHub Actions 自动构建 exe 并上传 artifact。工作流模板在 `docs/github-actions-build.yml`：在仓库里新建 `.github/workflows/build.yml` 把内容粘进去即可（网页上传即可，不需要额外权限）。
+推 tag（如 `v2.1`）时可用 GitHub Actions 自动构建 exe 并上传 artifact。工作流模板在 `docs/github-actions-build.yml`：在仓库里新建 `.github/workflows/build.yml` 把内容粘进去即可（网页上传即可，不需要额外权限）。
 
 
 
