@@ -47,7 +47,7 @@ Z-Library 桌面客户端（Windows / Python / Tkinter）：账号登录 → 查
 
 **[⬇ 下载最新版（Windows x64）](https://github.com/woterfagen/zlib-standalone/releases/latest)**（约 22 MB）
 
-当前最新是 **v2.1**（`zlib-standalone-v2.1-win64.zip`）；以后版本更新看 [Releases](https://github.com/woterfagen/zlib-standalone/releases) 列表，这个按钮永远指向最新一版。
+按钮永远指向**最新一版**；具体版本号与文件名见 [Releases](https://github.com/woterfagen/zlib-standalone/releases) 页面（页首徽章也会显示当前版本）。
 
 解压后双击 `ZlibStandalone.exe`。程序未签名，Windows 首次运行会提示「未知发布者」，
 点「更多信息 → 仍要运行」即可。首次启动是空账号，填自己的 Z-Library 邮箱密码（或粘贴浏览器 Cookie）。
