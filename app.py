@@ -43,7 +43,7 @@ from zlib_core import (
 from scan_window import ScanWindow
 
 APP_NAME = "Z-Library 独立客户端"
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 
 BASE_DIR = (
     os.path.dirname(os.path.abspath(sys.executable))
@@ -204,9 +204,19 @@ class App:
         # 下载控制：暂停 / 停止，以及失败的「待下载」清单
         self._dl_pause = threading.Event()
         self._dl_stop = threading.Event()
-        self._dl_state: dict = {}
         self._pending_lock = threading.Lock()
         self.pending: list[dict] = load_pending()
+        # 任务队列（搜索与下载分离，互不阻塞）
+        self._q_lock = threading.Lock()
+        self.search_queue: list[dict] = []
+        self._search_seq = 0
+        self._search_running = False
+        self._search_pause = threading.Event()
+        self._search_stop = threading.Event()
+        self.dl_queue: list[dict] = []
+        self._dl_seq = 0
+        self._dl_running = False
+        self._task_win = None
 
         root.title(f"{APP_NAME} v{APP_VERSION}")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -395,29 +405,49 @@ class App:
         self.tree.bind("<Double-1>", lambda _e: self.download_selected())
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select_book())
 
-        # ===== 右侧：封面 + 书目详情 ===== #
-        side = ttk.Frame(rf, width=246)
-        side.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
-        side.grid_propagate(False)   # 固定宽度、按行高裁剪，避免撑破布局
-        side.columnconfigure(0, weight=1)
+        # ===== 右侧：封面 + 书目详情（整栏可滚动，长简介能看全） ===== #
+        side_wrap = ttk.Frame(rf, width=254)
+        side_wrap.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+        side_wrap.grid_propagate(False)
+        side_wrap.rowconfigure(0, weight=1)
+        side_wrap.columnconfigure(0, weight=1)
+
+        self.side_canvas = tk.Canvas(side_wrap, width=232, highlightthickness=0,
+                                     background="#f7f7f7")
+        self.side_canvas.grid(row=0, column=0, sticky="nsew")
+        self.side_sb = ttk.Scrollbar(side_wrap, orient="vertical",
+                                     command=self.side_canvas.yview)
+        self.side_sb.grid(row=0, column=1, sticky="ns")
+        self.side_canvas.configure(yscrollcommand=self.side_sb.set)
+
+        side = ttk.Frame(self.side_canvas)
+        self._side_window = self.side_canvas.create_window((0, 0), window=side, anchor="nw")
+        side.bind("<Configure>", lambda _e: self.side_canvas.configure(
+            scrollregion=self.side_canvas.bbox("all")))
+        self.side_canvas.bind("<Configure>", lambda e: self.side_canvas.itemconfigure(
+            self._side_window, width=e.width))
+        # 鼠标滚轮：指针在侧栏里时滚侧栏
+        self.side_canvas.bind("<Enter>", lambda _e: self.side_canvas.bind_all(
+            "<MouseWheel>", self._on_side_wheel))
+        self.side_canvas.bind("<Leave>", lambda _e: self.side_canvas.unbind_all("<MouseWheel>"))
 
         self.lbl_cover = ttk.Label(side, text="（选中一行\n显示封面）", anchor="center",
                                    background="#f2f2f2", foreground="#888",
                                    font=("Microsoft YaHei UI", 9))
         self.lbl_cover.grid(row=0, column=0, sticky="ew", ipady=52)
 
-        self.lbl_d_title = ttk.Label(side, text="", wraplength=232, justify="left",
+        self.lbl_d_title = ttk.Label(side, text="", wraplength=214, justify="left",
                                      font=("Microsoft YaHei UI", 9, "bold"))
         self.lbl_d_title.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        self.lbl_d_info = ttk.Label(side, text="", wraplength=232, justify="left",
+        self.lbl_d_info = ttk.Label(side, text="", wraplength=214, justify="left",
                                     foreground="#444", font=("Microsoft YaHei UI", 9))
         self.lbl_d_info.grid(row=2, column=0, sticky="new", pady=(2, 0))
-        self.lbl_d_desc = ttk.Label(side, text="", wraplength=232, justify="left",
+        self.lbl_d_desc = ttk.Label(side, text="", wraplength=214, justify="left",
                                     foreground="#777", font=("Microsoft YaHei UI", 8))
         self.lbl_d_desc.grid(row=3, column=0, sticky="new", pady=(2, 0))
         self.btn_open_web = ttk.Button(side, text="浏览器打开该书页面", width=20,
                                        command=self.open_book_page, state="disabled")
-        self.btn_open_web.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        self.btn_open_web.grid(row=4, column=0, sticky="ew", pady=(6, 8))
 
         # ===== 下载 ===== #
         df = ttk.Frame(root)
@@ -458,8 +488,12 @@ class App:
                                       command=self.open_pending_window)
         self.btn_pending.grid(row=1, column=3, sticky="w", pady=(5, 0))
 
+        self.btn_tasks = ttk.Button(df, text="任务队列 0", width=12,
+                                    command=self.open_task_window)
+        self.btn_tasks.grid(row=1, column=3, sticky="w", padx=(96, 0), pady=(5, 0))
+
         self.var_auto_open = tk.BooleanVar(
-            value=bool(self.cfg.get("auto_open_folder", True)))
+            value=bool(self.cfg.get("auto_open_folder", False)))
         ttk.Checkbutton(df, text="下载后自动打开文件夹", variable=self.var_auto_open).grid(
             row=1, column=4, sticky="e", pady=(5, 0))
 
@@ -647,6 +681,15 @@ class App:
         return True
 
     def _pump(self):
+        """事件泵外层：任何异常都不能带走界面（否则按钮永远变灰、队列不再刷新）。"""
+        try:
+            self._pump_once()
+        except Exception:
+            self.logger.exception("事件处理异常（已跳过该事件，界面继续运行）")
+        finally:
+            self.root.after(120, self._pump)
+
+    def _pump_once(self):
         """主线程事件泵：worker 只投递消息，所有 Tk 操作都在主线程执行。"""
         try:
             while True:
@@ -683,14 +726,16 @@ class App:
                     except tk.TclError:
                         pass
                 elif kind == "dl_progress":
-                    done, total = payload
-                    state = getattr(self, "_dl_state", {})
-                    d_sum = sum(v[0] for v in state.values())
-                    t_sum = sum(v[1] for v in state.values())
+                    with self._q_lock:
+                        running = [t for t in self.dl_queue if t["status"] == "下载中"]
+                        d_sum = sum(t.get("done", 0) for t in running)
+                        t_sum = sum(t.get("total", 0) for t in running)
                     if t_sum:
                         self.pb["value"] = min(100, d_sum * 100.0 / t_sum)
                         self.lbl_pb.configure(
                             text=f"{d_sum/1048576:.1f} / {t_sum/1048576:.1f} MB")
+                    else:
+                        self.lbl_pb.configure(text="")
                 elif kind == "thumb":
                     iid, path = payload
                     self._set_thumb(iid, path)
@@ -705,6 +750,25 @@ class App:
                         self.reveal_in_explorer(self.last_saved_path)
                     if stopped:
                         messagebox.showwarning("下载额度受限", text)
+                elif kind == "tasks_refresh":
+                    self._render_tasks()
+                elif kind == "dl_buttons_on":
+                    self.btn_pause.configure(state="normal", text="暂停")
+                    self.btn_stop.configure(state="normal")
+                elif kind == "dl_buttons_off":
+                    self.btn_pause.configure(state="disabled", text="暂停")
+                    self.btn_stop.configure(state="disabled")
+                elif kind == "dl_progress_task":
+                    with self._q_lock:
+                        running = [t for t in self.dl_queue if t["status"] == "下载中"]
+                        d_sum = sum(t.get("done", 0) for t in running)
+                        t_sum = sum(t.get("total", 0) for t in running)
+                    if t_sum:
+                        self.pb["value"] = min(100, d_sum * 100.0 / t_sum)
+                        self.lbl_pb.configure(
+                            text=f"{d_sum/1048576:.1f} / {t_sum/1048576:.1f} MB")
+                    if self._task_win is not None and self._task_win.winfo_exists():
+                        self._render_tasks()
                 elif kind == "pending_count":
                     self._refresh_pending_btn(payload)
                 elif kind == "dl_buttons":
@@ -714,8 +778,7 @@ class App:
                     self._append_log("✗ " + str(payload))
                     self.lbl_status.configure(text=f"失败：{payload}")
         except queue.Empty:
-            pass
-        self.root.after(120, self._pump)
+            return
 
     def _append_log(self, msg: str):
         self.txt.configure(state="normal")
@@ -765,10 +828,21 @@ class App:
                 b.get("_query", ""), ""))
         self.btn_dl.configure(state="normal" if books else "disabled")
         self.lbl_status.configure(text=f"共 {len(books)} 条结果 · 双击任意行直接下载")
+        # 每轮新结果都回到顶端，免得停在上次滚动的位置
+        try:
+            self.tree.yview_moveto(0)
+        except tk.TclError:
+            pass
         self._reset_detail()
         self._load_thumbs(books)
 
     # ---------------- 封面 ---------------- #
+    def _on_side_wheel(self, event):
+        try:
+            self.side_canvas.yview_scroll(int(-event.delta / 120), "units")
+        except Exception:
+            pass
+
     def _reset_detail(self):
         self._current_book = None
         self._poster_ref = None
@@ -789,7 +863,7 @@ class App:
 
     def _load_thumbs(self, books: list[dict]):
         """后台并发抓封面做缩略图：6 线程，先到先显示，不阻塞界面。"""
-        session = self.client.session if self.client else None
+        session = getattr(self.client, "session", None) if self.client else None
         domain = self._cover_domain()
 
         def one(i: int, book: dict):
@@ -876,7 +950,7 @@ class App:
             self._set_poster(cached)
             return
         self.lbl_cover.configure(image="", text="封面加载中…")
-        session = self.client.session if self.client else None
+        session = getattr(self.client, "session", None) if self.client else None
 
         def job():
             try:
@@ -1043,10 +1117,9 @@ class App:
 
         self._worker(job)
 
+    # ---------------- 搜索队列 ---------------- #
     def search(self):
-        if self.busy:
-            self._log("上一个任务还没结束，稍等再搜（按钮变灰就是这个原因）")
-            return
+        """把一次搜索加入队列（不再因为“正在下载”而被拒绝）。"""
         if not self.client:
             messagebox.showinfo("请先登录", "搜索前请先登录账号。")
             return
@@ -1055,76 +1128,256 @@ class App:
             return
         lang = dict(LANGUAGE_CHOICES).get(self.var_lang.get(), "")
         ext = dict(EXTENSION_CHOICES).get(self.var_ext.get(), "")
-        limit = int(self.var_limit.get() or 20)
-        self._set_busy(True)
-        self.lbl_status.configure(text="搜索中 ...")
-        self._log(f"搜索「{q}」（数量={limit}，语言={lang or '不限'}，格式={ext or '不限'}）"
-                  + ("—— 500 条要 20~40 秒，请稍等" if limit >= 300 else "") + " ...")
+        limit = int(self.var_limit.get() or 100)
+        self._enqueue_search(q, lang, ext, limit)
 
-        def job():
-            books = self.client.search(q, limit=limit, language=lang, extension=ext)
-            for b in books:
-                b["_query"] = q
-            self.q.put(("books", books))
-            self._log(f"✓ 搜索到 {len(books)} 条结果")
+    def _enqueue_search(self, query: str, lang: str, ext: str, limit: int) -> dict:
+        with self._q_lock:
+            self._search_seq += 1
+            task = {"seq": self._search_seq, "query": query, "lang": lang,
+                    "ext": ext, "limit": limit, "status": "排队", "count": 0,
+                    "ts": time.strftime("%H:%M:%S")}
+            self.search_queue.append(task)
+            pending = sum(1 for t in self.search_queue if t["status"] == "排队")
+        self._log(f"搜索入队：{query}（数量 {limit}，排队 {pending} 个）")
+        self._refresh_task_win()
+        self._ensure_search_worker()
+        return task
 
-        self._worker(job)
+    def _ensure_search_worker(self):
+        with self._q_lock:
+            if self._search_running:
+                return
+            self._search_running = True
+        threading.Thread(target=self._search_loop, daemon=True).start()
 
-    # ---------------- 多书名批量搜索（来自识别窗口） ---------------- #
+    def _search_loop(self):
+        while True:
+            if self._search_stop.is_set():
+                break
+            while self._search_pause.is_set() and not self._search_stop.is_set():
+                time.sleep(0.2)
+            if self._search_stop.is_set():
+                break
+            with self._q_lock:
+                task = next((t for t in self.search_queue if t["status"] == "排队"), None)
+                if task:
+                    task["status"] = "搜索中"
+            if task is None:
+                with self._q_lock:
+                    self._search_running = False
+                self._refresh_task_win()
+                return
+            try:
+                books = self.client.search(task["query"], limit=task["limit"],
+                                           language=task["lang"], extension=task["ext"])
+                for b in books:
+                    b["_query"] = task["query"]
+                with self._q_lock:
+                    task["status"] = "完成"
+                    task["count"] = len(books)
+                self.q.put(("books", books))
+                self._log(f"✓ 搜索「{task['query']}」{len(books)} 条")
+            except ZlibError as e:
+                with self._q_lock:
+                    task["status"] = "失败"
+                    task["error"] = e.message[:60]
+                self.logger.error("搜索失败「%s」[%s] %s", task["query"], e.category, e.message)
+                self._log(f"✗ 搜索「{task['query']}」失败：{e.message}")
+            except Exception as e:                      # 兜住，别让队列线程静默死掉
+                with self._q_lock:
+                    task["status"] = "失败"
+                    task["error"] = str(e)[:60]
+                self.logger.error("搜索异常「%s」：%s", task["query"], e)
+            self._refresh_task_win()
+
     def search_many(self, queries: list[str]):
-        if not queries:
-            return
         if not self.client:
             messagebox.showinfo("请先登录", "搜索前请先登录账号。")
             return
-        if self.busy:
-            messagebox.showinfo("正在忙", "当前还有任务在跑，稍等一下再投递。")
-            return
         lang = dict(LANGUAGE_CHOICES).get(self.var_lang.get(), "")
         ext = dict(EXTENSION_CHOICES).get(self.var_ext.get(), "")
-        limit = int(self.var_limit.get() or 20)
-        queries = [q.strip() for q in queries if q.strip()]
-        self._set_busy(True)
-        self._log(f"批量搜索 {len(queries)} 个书名（每个取 {limit} 条，语言={lang or '不限'}，"
-                  f"格式={ext or '不限'}）")
-        self.lbl_status.configure(text=f"批量搜索 0/{len(queries)} ...")
+        limit = int(self.var_limit.get() or 100)
+        queries = [q.strip() for q in queries if q and q.strip()]
+        for q in queries:
+            self._enqueue_search(q, lang, ext, limit)
+        if queries:
+            self._log(f"批量搜索：{len(queries)} 个关键词已入队")
 
-        def job():
-            merged: list[dict] = []
-            index: dict = {}
-            failed = 0
-            for i, q in enumerate(queries, 1):
-                self.lbl_status.configure(text=f"批量搜索 {i}/{len(queries)}：「{q}」")
-                try:
-                    books = self.client.search(q, limit=limit, language=lang,
-                                               extension=ext)
-                except ZlibError as e:
-                    failed += 1
-                    self.logger.error("批量搜索失败「%s」[%s] %s", q, e.category, e.message)
-                    self._log(f"  ✗ 「{q}」失败：{e.message}")
-                    continue
-                for b in books:
-                    key = b.get("id")
-                    if key in index:
-                        first = index[key]
-                        if q not in first.get("_sources", [first.get("_query", "")]):
-                            first.setdefault("_sources", [first.get("_query", "")]).append(q)
-                            first["_query"] = "、".join(s for s in first["_sources"] if s)
+    # ---------------- 下载队列 ---------------- #
+    def download_selected(self):
+        if not self.client:
+            return
+        idxs = sorted(int(i) for i in self.tree.selection())
+        if not idxs:
+            messagebox.showinfo("未选择", "请先选中要下载的行（Ctrl/Shift 可多选）。")
+            return
+        if not self.var_dir.get().strip():
+            messagebox.showwarning("缺少目录", "请先选择保存目录。")
+            return
+        if not self.ensure_save_dir():
+            messagebox.showerror(
+                "保存目录不可写",
+                "当前保存目录写不进去（权限被拒）。请在「保存到」里换一个目录。\n\n详细原因见日志。")
+            return
+        books = [self.books[i] for i in idxs if 0 <= i < len(self.books)]
+        self._enqueue_downloads(books, [str(i) for i in idxs])
+
+    def _enqueue_downloads(self, books, iids=None):
+        iids = list(iids or [])
+        with self._q_lock:
+            for n, b in enumerate(books):
+                self._dl_seq += 1
+                self.dl_queue.append({
+                    "seq": self._dl_seq, "book": b,
+                    "iid": iids[n] if n < len(iids) else None,
+                    "status": "排队", "done": 0, "total": 0,
+                    "ts": time.strftime("%H:%M:%S"),
+                })
+            pending = sum(1 for t in self.dl_queue if t["status"] == "排队")
+        self._log(f"下载入队：{len(books)} 本（排队 {pending} 本）")
+        self._refresh_task_win()
+        self._ensure_dl_worker()
+
+    def _ensure_dl_worker(self):
+        with self._q_lock:
+            if self._dl_running:
+                return
+            self._dl_running = True
+        threading.Thread(target=self._dl_loop, daemon=True).start()
+
+    def _dl_loop(self):
+        threads = max(1, min(8, int(self.var_threads.get() or 2)))
+        save_dir = self.var_dir.get().strip()
+        self._dl_stop.clear()
+        self._dl_pause.clear()
+        self.q.put(("dl_buttons_on", None))
+        lock = self._q_lock
+        stats = {"ok": 0, "fail": 0, "aborted": 0, "stopped": ""}
+
+        def pick():
+            with lock:
+                for t in self.dl_queue:
+                    if t["status"] == "排队":
+                        t["status"] = "下载中"
+                        return t
+            return None
+
+        def worker():
+            client = self.client.clone() if hasattr(self.client, "clone") else self.client
+            try:
+                while True:
+                    if self._dl_stop.is_set():
+                        return
+                    while self._dl_pause.is_set() and not self._dl_stop.is_set():
+                        time.sleep(0.2)
+                    if self._dl_stop.is_set():
+                        return
+                    task = pick()
+                    if task is None:
+                        return
+                    book = task["book"]
+                    title = book.get("title", "?")
+                    iid = task.get("iid")
+                    if iid:
+                        self.q.put(("dl_status", (iid, "下载中")))
+                    self._log(f"  ↓ 《{title}》开始")
+
+                    def cb(done, total, _t=task):
+                        _t["done"], _t["total"] = done, total
+                        self.q.put(("dl_progress_task", _t["seq"]))
+
+                    try:
+                        info = client.download_to(book, save_dir, progress=cb,
+                                                  cancel=self._dl_stop.is_set)
+                    except ZlibError as e:
+                        aborted = (e.category == "aborted")
+                        with lock:
+                            task["status"] = "已停止" if aborted else "失败"
+                            task["error"] = e.message[:80]
+                            if aborted:
+                                stats["aborted"] += 1
+                            else:
+                                stats["fail"] += 1
+                            if e.category == "quota_exhausted":
+                                stats["stopped"] = e.message[:120]
+                        self.logger.error("下载失败 id=%s《%s》[%s] %s",
+                                          book.get("id"), title, e.category, e.message)
+                        if iid:
+                            self.q.put(("dl_status", (iid, "已停止" if aborted else "失败")))
+                        self._pending_add(book, "已停止" if aborted else e.message)
                         continue
-                    b["_query"] = q
-                    b["_sources"] = [q]
-                    index[key] = b
-                    merged.append(b)
-                self.q.put(("books", list(merged)))
-                self._log(f"  ✓ 「{q}」{len(books)} 条，累计 {len(merged)} 条"
-                          + ("（已去重）" if len(books) else ""))
-            self.q.put(("books", merged))
-            summary = (f"批量搜索完成：{len(queries) - failed}/{len(queries)} 个书名成功，"
-                       f"合并去重后 {len(merged)} 条结果")
-            self._log(summary)
-            self.q.put(("summary", (summary, False)))
+                    except Exception as e:
+                        with lock:
+                            task["status"] = "异常"
+                            task["error"] = str(e)[:80]
+                            stats["fail"] += 1
+                        self.logger.error("下载异常《%s》：%s", title, e)
+                        self._pending_add(book, f"异常：{e}"[:120])
+                        continue
 
-        self._worker(job)
+                    with lock:
+                        task["status"] = "完成"
+                        stats["ok"] += 1
+                    self._pending_remove(book)
+                    if iid:
+                        self.q.put(("dl_status", (iid, "✓")))
+                    self._log(f"  ✓ {info['filename']}  {info['size']}  "
+                              f"{info['seconds']}s  文件位置：{info['path']}"
+                              f"  剩余额度 {info['downloads_left']}")
+                    self.q.put(("done", info))
+            finally:
+                if client is not self.client:
+                    client.close()
+
+        pool = [threading.Thread(target=worker, daemon=True) for _ in range(threads)]
+        for t in pool:
+            t.start()
+        for t in pool:
+            t.join()
+
+        # 停止/额度用尽后仍排队的：标未开始并入待下载
+        with lock:
+            leftover = [t for t in self.dl_queue if t["status"] == "排队"]
+        for t in leftover:
+            with lock:
+                t["status"] = "未开始"
+            if t.get("iid"):
+                self.q.put(("dl_status", (t["iid"], "未开始")))
+            self._pending_add(t["book"], "已停止未开始")
+
+        with lock:
+            self._dl_running = False
+        self.q.put(("dl_buttons_off", None))
+        try:
+            self.q.put(("status", self.client.refresh_status()))
+        except ZlibError:
+            pass
+        summary = f"下载结束：成功 {stats['ok']} 本，失败 {stats['fail']} 本"
+        if stats["aborted"]:
+            summary += f"，中断 {stats['aborted']} 本"
+        if stats["stopped"]:
+            summary += f"（额度用尽：{stats['stopped']}）"
+        self._log(summary)
+        self.q.put(("summary", (summary, bool(stats["stopped"]))))
+        self._refresh_task_win()
+
+    # ---------------- 暂停 / 停止（搜索与下载各自独立） ---------------- #
+    def toggle_pause(self):
+        """暂停/继续下载队列。"""
+        if self._dl_pause.is_set():
+            self._dl_pause.clear()
+            self.btn_pause.configure(text="暂停")
+            self._log("▶ 继续下载队列")
+        else:
+            self._dl_pause.set()
+            self.btn_pause.configure(text="继续")
+            self._log("⏸ 下载队列已暂停（正在传的那本会下完）")
+
+    def stop_downloads(self):
+        self._dl_stop.set()
+        self._dl_pause.clear()
+        self._log("■ 正在停止下载：中断传输，未完成的 .part 会删除并记入「待下载」")
 
     # ---------------- 识别窗口 ---------------- #
     def open_scan_window(self):
@@ -1163,203 +1416,179 @@ class App:
         except AttributeError:
             webbrowser.open("file://" + d)
 
-    def download_selected(self):
-        if self.busy:
-            self._log("上一个任务还没结束，稍后再点下载")
+    # ---------------- 任务队列窗口 ---------------- #
+    def open_task_window(self):
+        if self._task_win is not None and self._task_win.winfo_exists():
+            self._task_win.deiconify()
+            self._task_win.lift()
             return
-        if not self.client:
+
+        win = tk.Toplevel(self.root)
+        self._task_win = win
+        win.title("任务队列（搜索 / 下载分开排队，可调优先级）")
+        win.geometry("900x620")
+        win.minsize(760, 520)
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(1, weight=1)
+        win.rowconfigure(3, weight=2)
+        self._task_focus = "dl"
+
+        sf = ttk.LabelFrame(win, text=" 搜索队列 ")
+        sf.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(8, 2))
+        sf.columnconfigure(0, weight=1)
+        s_cols = ("seq", "query", "status", "count", "ts")
+        s_heads = {"seq": ("#", 40), "query": ("关键词", 380), "status": ("状态", 140),
+                   "count": ("结果", 60), "ts": ("入队", 80)}
+        self.tree_search_q = ttk.Treeview(sf, columns=s_cols, show="headings", height=4)
+        for c in s_cols:
+            self.tree_search_q.heading(c, text=s_heads[c][0])
+            self.tree_search_q.column(c, width=s_heads[c][1], anchor="w",
+                                      stretch=(c == "query"))
+        ssb = ttk.Scrollbar(sf, orient="vertical", command=self.tree_search_q.yview)
+        self.tree_search_q.configure(yscrollcommand=ssb.set)
+        self.tree_search_q.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=5)
+        ssb.grid(row=0, column=1, sticky="ns", pady=5, padx=(0, 6))
+        self.tree_search_q.bind("<FocusIn>", lambda _e: setattr(self, "_task_focus", "search"))
+
+        df = ttk.LabelFrame(win, text=" 下载队列 ")
+        df.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=8, pady=(6, 2))
+        df.columnconfigure(0, weight=1)
+        df.rowconfigure(0, weight=1)
+        d_cols = ("seq", "title", "status", "progress", "ts")
+        d_heads = {"seq": ("#", 40), "title": ("书名", 400), "status": ("状态", 110),
+                   "progress": ("进度", 120), "ts": ("入队", 80)}
+        self.tree_dl_q = ttk.Treeview(df, columns=d_cols, show="headings")
+        for c in d_cols:
+            self.tree_dl_q.heading(c, text=d_heads[c][0])
+            self.tree_dl_q.column(c, width=d_heads[c][1], anchor="w",
+                                  stretch=(c == "title"))
+        dsb = ttk.Scrollbar(df, orient="vertical", command=self.tree_dl_q.yview)
+        self.tree_dl_q.configure(yscrollcommand=dsb.set)
+        self.tree_dl_q.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=5)
+        dsb.grid(row=0, column=1, sticky="ns", pady=5, padx=(0, 6))
+        self.tree_dl_q.bind("<FocusIn>", lambda _e: setattr(self, "_task_focus", "dl"))
+
+        bar = ttk.Frame(win)
+        bar.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
+        ttk.Label(bar, text="↑↓ 调整优先级", style="Hint.TLabel").pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="上移", width=6,
+                   command=lambda: self._task_move(-1)).pack(side="left")
+        ttk.Button(bar, text="下移", width=6,
+                   command=lambda: self._task_move(1)).pack(side="left", padx=4)
+        ttk.Button(bar, text="删除选中", width=9,
+                   command=self._task_delete).pack(side="left", padx=(10, 4))
+        ttk.Button(bar, text="清空已完成", width=10,
+                   command=self._task_clear_done).pack(side="left", padx=4)
+        ttk.Button(bar, text="暂停下载", width=9,
+                   command=self.toggle_pause).pack(side="left", padx=(14, 4))
+        ttk.Button(bar, text="停止下载", width=9,
+                   command=self.stop_downloads).pack(side="left")
+        ttk.Button(bar, text="关闭", width=8, command=win.destroy).pack(side="right")
+
+        self._render_tasks()
+
+    def _refresh_task_win(self):
+        """任何线程都能调：只往主线程投递一次刷新。"""
+        self.q.put(("tasks_refresh", None))
+
+    def _render_tasks(self):
+        with self._q_lock:
+            s_items = [dict(t) for t in self.search_queue]
+            d_items = []
+            for t in self.dl_queue:
+                book = t.get("book") or {}
+                total, done = t.get("total") or 0, t.get("done") or 0
+                if t["status"] == "下载中" and total:
+                    prog = f"{done/total*100:.0f}% {done/1048576:.1f}MB"
+                elif t["status"] == "完成":
+                    prog = "100%"
+                else:
+                    prog = ""
+                d_items.append({"seq": t["seq"], "title": book.get("title", "?"),
+                                "status": t["status"], "progress": prog,
+                                "ts": t.get("ts", ""), "error": t.get("error", "")})
+        pending_dl = sum(1 for t in d_items if t["status"] in ("排队", "下载中", "未开始"))
+        pending_s = sum(1 for t in s_items if t["status"] in ("排队", "搜索中"))
+        try:
+            self.btn_tasks.configure(text=f"任务队列 {pending_dl + pending_s}")
+        except Exception:
+            pass
+
+        if self._task_win is None or not self._task_win.winfo_exists():
             return
-        idxs = sorted(int(i) for i in self.tree.selection())
-        if not idxs:
-            messagebox.showinfo("未选择", "请先选中要下载的行（Ctrl/Shift 可多选）。")
+        sel_s = self.tree_search_q.selection()
+        sel_d = self.tree_dl_q.selection()
+        self.tree_search_q.delete(*self.tree_search_q.get_children())
+        for t in s_items:
+            status = t["status"]
+            if status == "失败" and t.get("error"):
+                status = f"失败：{t['error']}"
+            self.tree_search_q.insert("", "end", iid=str(t["seq"]), values=(
+                t["seq"], t["query"], status, t["count"], t["ts"]))
+        try:
+            self.tree_search_q.selection_set(sel_s)
+        except tk.TclError:
+            pass
+
+        self.tree_dl_q.delete(*self.tree_dl_q.get_children())
+        for t in d_items:
+            self.tree_dl_q.insert("", "end", iid=str(t["seq"]), values=(
+                t["seq"], t["title"], t["status"], t["progress"], t["ts"]))
+        try:
+            self.tree_dl_q.selection_set(sel_d)
+        except tk.TclError:
+            pass
+
+    def _queue_of(self):
+        if getattr(self, "_task_focus", "dl") == "search":
+            return self.search_queue, self.tree_search_q
+        return self.dl_queue, self.tree_dl_q
+
+    def _task_move(self, delta: int):
+        queue, tree = self._queue_of()
+        sel = tree.selection()
+        if not sel:
             return
-        if not self.var_dir.get().strip():
-            messagebox.showwarning("缺少目录", "请先选择保存目录。")
+        seqs = {int(i) for i in sel}
+        with self._q_lock:
+            idxs = [k for k, t in enumerate(queue) if t["seq"] in seqs]
+            order = idxs if delta > 0 else list(reversed(idxs))
+            for k in order:
+                j = k + delta
+                if 0 <= j < len(queue) \
+                        and queue[k]["status"] in ("排队", "未开始") \
+                        and queue[j]["status"] in ("排队", "未开始"):
+                    queue[k], queue[j] = queue[j], queue[k]
+        self._render_tasks()
+
+    def _task_delete(self):
+        queue, tree = self._queue_of()
+        sel = tree.selection()
+        if not sel:
             return
-        if not self.ensure_save_dir():
-            messagebox.showerror(
-                "保存目录不可写",
-                "当前保存目录写不进去（权限被拒）。请在「保存到」里换一个目录，"
-                "例如用户目录下的 Documents\\ZLibrary。\n\n详细原因见日志。")
-            return
-        books = [self.books[i] for i in idxs if 0 <= i < len(self.books)]
-        self._start_download(books, [str(i) for i in idxs])
+        seqs = {int(i) for i in sel}
+        removed = 0
+        with self._q_lock:
+            keep = []
+            for t in queue:
+                if t["seq"] in seqs and t["status"] in (
+                        "排队", "未开始", "完成", "失败", "已停止"):
+                    removed += 1
+                    continue
+                keep.append(t)
+            queue[:] = keep
+        self._log(f"队列：删除 {removed} 项")
+        self._render_tasks()
 
-    # ---------------- 暂停 / 停止 ---------------- #
-    def toggle_pause(self):
-        if not self.busy:
-            return
-        if self._dl_pause.is_set():
-            self._dl_pause.clear()
-            self.btn_pause.configure(text="暂停")
-            self._log("▶ 继续下载")
-            self.lbl_status.configure(text="继续下载…")
-        else:
-            self._dl_pause.set()
-            self.btn_pause.configure(text="继续")
-            self._log("⏸ 已暂停：正在传的那本会下完，排队的不再启动")
-            self.lbl_status.configure(text="已暂停（正在传的那本会完成）")
-
-    def stop_downloads(self):
-        if not self.busy:
-            return
-        self._dl_stop.set()
-        self._dl_pause.clear()
-        self._log("■ 正在停止：中断传输，未完成的 .part 会删除并记入「待下载」")
-        self.lbl_status.configure(text="正在停止…")
-
-    # ---------------- 下载核心（「待下载」复用同一套） ---------------- #
-    def _start_download(self, books, iids=None, note=""):
-        if not books:
-            return
-        save_dir = self.var_dir.get().strip()
-        threads = max(1, min(8, int(self.var_threads.get() or 2)))
-        iids = list(iids or [])
-        self._dl_pause.clear()
-        self._dl_stop.clear()
-        self._dl_state = {}
-        for iid in iids:
-            self._dl_state[iid] = [0, 0]
-            try:
-                self.tree.set(iid, "st", "排队")
-            except tk.TclError:
-                pass
-        self._set_busy(True)
-        self.btn_pause.configure(state="normal", text="暂停")
-        self.btn_stop.configure(state="normal")
-        self._log(f"开始下载 {len(books)} 本 -> {save_dir}（并发 {threads}）{note}")
-
-        def job():
-            import queue as _q
-
-            work = _q.Queue()
-            for n, b in enumerate(books):
-                work.put((iids[n] if n < len(iids) else f"p{n}", b))
-
-            lock = threading.Lock()
-            stats = {"ok": 0, "fail": 0, "stopped": "", "aborted": 0}
-            state = self._dl_state
-
-            def wait_if_paused():
-                while self._dl_pause.is_set() and not self._dl_stop.is_set():
-                    time.sleep(0.2)
-
-            def worker():
-                client = self.client.clone() if hasattr(self.client, "clone") else self.client
-                try:
-                    while True:
-                        if self._dl_stop.is_set():
-                            return
-                        wait_if_paused()
-                        if self._dl_stop.is_set():
-                            return
-                        try:
-                            iid, book = work.get_nowait()
-                        except _q.Empty:
-                            return
-                        title = book.get("title", "?")
-                        self.q.put(("dl_status", (iid, "下载中")))
-                        self._log(f"  ↓ 《{title}》开始")
-
-                        def cb(done, total, _iid=iid):
-                            if _iid in state:
-                                state[_iid][0] = done
-                                state[_iid][1] = total
-                                self.q.put(("dl_progress", tuple(state[_iid])))
-
-                        try:
-                            info = client.download_to(book, save_dir, progress=cb,
-                                                      cancel=self._dl_stop.is_set)
-                        except ZlibError as e:
-                            aborted = (e.category == "aborted")
-                            with lock:
-                                if aborted:
-                                    stats["aborted"] += 1
-                                else:
-                                    stats["fail"] += 1
-                                if e.category == "quota_exhausted":
-                                    stats["stopped"] = e.message[:160]
-                            self.logger.error("下载失败 id=%s《%s》[%s] %s",
-                                              book.get("id"), title, e.category, e.message)
-                            self.q.put(("dl_status", (iid, "已停止" if aborted else "失败")))
-                            self._pending_add(book, "已停止" if aborted else e.message)
-                            if not aborted:
-                                self.q.put(("error", f"《{title}》：{e.message}"))
-                            if e.category == "quota_exhausted":
-                                # 额度用尽：排队的也记进「待下载」，等恢复后一键续传
-                                rest = []
-                                while True:
-                                    try:
-                                        _iid, b = work.get_nowait()
-                                    except _q.Empty:
-                                        break
-                                    rest.append((_iid, b))
-                                    self.q.put(("dl_status", (_iid, "待续传")))
-                                for _iid, b in rest:
-                                    self._pending_add(b, "额度用尽未开始")
-                                if rest:
-                                    self._log(f"  额度已用完：另外 {len(rest)} 本已记入「待下载」")
-                            work.task_done()
-                            continue
-                        except Exception as e:
-                            with lock:
-                                stats["fail"] += 1
-                            self.logger.error("下载异常《%s》：%s", title, e)
-                            self.q.put(("dl_status", (iid, "异常")))
-                            self._pending_add(book, f"异常：{e}"[:120])
-                            work.task_done()
-                            continue
-
-                        with lock:
-                            stats["ok"] += 1
-                        self._pending_remove(book)
-                        self.q.put(("dl_status", (iid, "✓")))
-                        self._log(f"  ✓ {info['filename']}  {info['size']}  "
-                                  f"{info['seconds']}s  文件位置：{info['path']}"
-                                  f"  剩余额度 {info['downloads_left']}")
-                        self.q.put(("done", info))
-                        work.task_done()
-                finally:
-                    if client is not self.client:
-                        client.close()
-
-            pool = [threading.Thread(target=worker, daemon=True) for _ in range(threads)]
-            for t in pool:
-                t.start()
-            for t in pool:
-                t.join()
-
-            # 停止/额度用尽后，仍排队的书标记「未开始」并记入「待下载」
-            leftover = []
-            while True:
-                try:
-                    _iid, b = work.get_nowait()
-                except _q.Empty:
-                    break
-                leftover.append((_iid, b))
-            for _iid, b in leftover:
-                try:
-                    self.tree.set(_iid, "st", "未开始")
-                except tk.TclError:
-                    pass
-                self._pending_add(b, "已停止未开始")
-            if leftover:
-                self._log(f"  另有 {len(leftover)} 本未开始，已记入「待下载」")
-
-            self.q.put(("dl_buttons", None))
-            try:
-                self.q.put(("status", self.client.refresh_status()))
-            except ZlibError:
-                pass
-            summary = f"结束：成功 {stats['ok']} 本，失败 {stats['fail']} 本"
-            if stats["aborted"]:
-                summary += f"，中断 {stats['aborted']} 本"
-            if stats["stopped"]:
-                summary += f"（额度用尽：{stats['stopped']}）"
-            self._log(summary)
-            self.q.put(("summary", (summary, bool(stats["stopped"]))))
-
-        self._worker(job)
+    def _task_clear_done(self):
+        queue, _tree = self._queue_of()
+        with self._q_lock:
+            done = {"完成", "失败", "已停止", "未开始"}
+            before = len(queue)
+            queue[:] = [t for t in queue if t["status"] not in done]
+            n = before - len(queue)
+        self._log(f"队列：清理 {n} 个已结束项")
+        self._render_tasks()
 
     # ---------------- 「待下载」清单 ---------------- #
     @staticmethod
@@ -1468,7 +1697,7 @@ class App:
                       "title": it.get("title", ""), "author": it.get("author", ""),
                       "extension": it.get("extension", "")} for it in items]
             self._log(f"从「待下载」续传 {len(books)} 本")
-            self._start_download(books, [], note="（续传）")
+            self._enqueue_downloads(books)
             win.after(800, refresh)
 
         def delete_sel():
@@ -1508,25 +1737,66 @@ class App:
 
     # ---------------- 下载完把文件夹位置亮出来 ---------------- #
     def reveal_in_explorer(self, path: str):
-        """资源管理器打开父目录并选中该文件。
+        """在资源管理器里选中该文件。
 
-        坑：`/select,<路径>` 后面不能裸跟路径——文件名里带逗号（如
-        "Art, Aesthetics, and the Br_.pdf"）会在第一个逗号处被截断，
-        Explorer 弹「Windows 找不到文件」。必须把路径整体加引号。
+        不再用 `explorer /select,...`：那条命令在本机实测会拉起
+        「explorer.exe - Application Error (0xc0000142)」。改用 Shell 官方接口
+        SHOpenFolderAndSelectItems，失败才退回「只打开目录」。
         """
+        target = os.path.normpath(path)
+        if os.name != "nt":
+            webbrowser.open("file://" + os.path.dirname(target))
+            return
+        if not os.path.exists(target):
+            self._open_dir_safely(os.path.dirname(target))
+            return
         try:
-            if os.name != "nt":
-                webbrowser.open("file://" + os.path.dirname(path))
-                return
-            target = os.path.normpath(path)
-            if os.path.exists(target):
-                cmd = f'explorer /select,"{target}"'
-            else:                      # 文件不在（被移动/删除）就退回到打开目录
-                cmd = f'explorer "{os.path.dirname(target)}"'
-            self.logger.info("打开资源管理器：%s", cmd)
-            subprocess.Popen(cmd)
+            self._shell_select(target)
+            self.logger.info("已在资源管理器选中：%s", target)
         except Exception as e:
-            self._log(f"打开所在文件夹失败：{e}")
+            self.logger.warning("Shell 选中失败（%s），改为打开目录", e)
+            self._open_dir_safely(os.path.dirname(target))
+
+    @staticmethod
+    def _shell_select(path: str):
+        """SHParseDisplayName + SHOpenFolderAndSelectItems（64 位安全）。"""
+        import ctypes
+        from ctypes import wintypes
+
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+
+        shell32.SHParseDisplayName.argtypes = [
+            wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        shell32.SHParseDisplayName.restype = ctypes.c_long
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+
+        try:
+            ole32.CoInitialize(None)
+        except Exception:
+            pass
+        pidl = ctypes.c_void_p()
+        eaten = wintypes.DWORD()
+        hr = shell32.SHParseDisplayName(path, None, ctypes.byref(pidl), 0,
+                                        ctypes.byref(eaten))
+        if hr != 0 or not pidl.value:
+            raise OSError(f"SHParseDisplayName hr=0x{hr & 0xFFFFFFFF:08X}")
+        try:
+            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+            if hr != 0:
+                raise OSError(f"SHOpenFolderAndSelectItems hr=0x{hr & 0xFFFFFFFF:08X}")
+        finally:
+            ole32.CoTaskMemFree(pidl)
+
+    def _open_dir_safely(self, folder: str):
+        try:
+            os.startfile(folder)  # noqa: S606
+        except Exception as e:
+            self._log(f"打开目录失败：{e}")
 
     def open_last_file(self):
         """用系统默认程序打开刚下载的文件（不想翻文件夹时用这个）。"""
