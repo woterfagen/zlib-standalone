@@ -16,10 +16,6 @@ Z-Library 桌面客户端（Windows / Python / Tkinter）：账号登录 → 查
 
 
 
-主界面
-
-<img width="1122" height="839" alt="image" src="https://github.com/user-attachments/assets/aa708818-f419-4df8-b523-8c631c3d6351" />
-
 ## 功能一览
 
 
@@ -42,12 +38,6 @@ Z-Library 桌面客户端（Windows / Python / Tkinter）：账号登录 → 查
 - **可排查**：日志落盘（滚动 5 份）、镜像体检、失败原因精确到 DNS/超时/TLS/人机验证/5xx
 - **精确定位**：下载完用 Shell 接口 `SHOpenFolderAndSelectItems` 在资源管理器选中文件（不再用 `explorer /select`，避免 `0xc0000142`），另有「打开文件」直接调默认程序
 - **详情可滚动**：右侧封面与书目信息整栏可滚动，长简介不会被截断
-
-
-
-![识别窗口](docs/screenshot-scan.png)
-
-![待下载](docs/screenshot-pending.png)
 
 
 
@@ -394,8 +384,6 @@ cli.py            命令行版，与 GUI 共用 zlib_core
 
 | 界面提示 | 原因 / 处理 |
 
-| --- | --- |
-
 | `登录失败：Incorrect email or password` | 密码错或该邮箱在 Z-Library 还没注册 |
 
 | `当前 IP 被 Z-Library 限流（#ipd3）` | 登录端点风控。勾「用 Cookie 凭证登录」走 profile 验证，或在「代理」填 `http://127.0.0.1:7897` 换节点 |
@@ -552,3 +540,5 @@ MIT License，见 [LICENSE](LICENSE)。
 
 个人学习使用；因使用本工具产生的任何后果由使用者自行承担。仓库中不含任何账号、密钥或书籍文件。
 
+## 特别鸣谢
+Deepseek Harness的coding
