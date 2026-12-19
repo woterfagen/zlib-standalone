@@ -43,7 +43,7 @@ from zlib_core import (
 from scan_window import ScanWindow
 
 APP_NAME = "Z-Library 独立客户端"
-APP_VERSION = "2.1"
+APP_VERSION = "2.2.0"
 
 BASE_DIR = (
     os.path.dirname(os.path.abspath(sys.executable))
@@ -1182,14 +1182,29 @@ class App:
                 with self._q_lock:
                     task["status"] = "失败"
                     task["error"] = e.message[:60]
-                self.logger.error("搜索失败「%s」[%s] %s", task["query"], e.category, e.message)
+                self.logger.error("搜索失败「%s」[%s] %s%s", task["query"], e.category, e.message,
+                                  f" | {e.detail[:160]}" if e.detail else "")
                 self._log(f"✗ 搜索「{task['query']}」失败：{e.message}")
+                if e.category == "rate_limited":
+                    # 被限流后别紧接着打下一发，暂停队列 60 秒（可被「停止」打断）
+                    self._log("检测到 Z-Library 限流（HTTP 429），搜索队列暂停 60 秒，避免越限越久…")
+                    deadline = time.time() + 60
+                    while time.time() < deadline and not self._search_stop.is_set():
+                        time.sleep(0.2)
             except Exception as e:                      # 兜住，别让队列线程静默死掉
                 with self._q_lock:
                     task["status"] = "失败"
                     task["error"] = str(e)[:60]
                 self.logger.error("搜索异常「%s」：%s", task["query"], e)
             self._refresh_task_win()
+            # 批量搜索时条目之间留 2 秒间隔，降低再次触发限流的概率
+            with self._q_lock:
+                more = any(t["status"] == "排队" for t in self.search_queue)
+            if more:
+                for _ in range(10):
+                    if self._search_stop.is_set():
+                        break
+                    time.sleep(0.2)
 
     def search_many(self, queries: list[str]):
         if not self.client:

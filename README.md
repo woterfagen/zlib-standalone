@@ -38,6 +38,7 @@ Z-Library 桌面客户端（Windows / Python / Tkinter）：账号登录 → 查
 - **可排查**：日志落盘（滚动 5 份）、镜像体检、失败原因精确到 DNS/超时/TLS/人机验证/5xx
 - **精确定位**：下载完用 Shell 接口 `SHOpenFolderAndSelectItems` 在资源管理器选中文件（不再用 `explorer /select`，避免 `0xc0000142`），另有「打开文件」直接调默认程序
 - **详情可滚动**：右侧封面与书目信息整栏可滚动，长简介不会被截断
+- **浏览器回退（v2.2）**：eAPI 接口被限流、返回非 JSON 或域名不可用时，自动改用本机 Chrome/Edge 的网页版 `papi`/原生下载完成登录、额度查询、搜索与下载，用户无感；本机需装有 Chrome 或 Edge
 
 
 
@@ -506,6 +507,12 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1 -Mode onedir
 
 
 ## 更新日志
+
+### v2.2
+
+- 新增**浏览器回退**：eAPI 被限流/返回非 JSON/域名不可用时，自动启用本机 Chrome/Edge 访问网页版完成登录、额度、搜索与原生下载（`zl_browser.py`，隐藏窗口 CDP，不弹浏览器窗口）
+- 登录、刷新额度、搜索、下载四条链路均支持回退；浏览器结果与 eAPI 结果共用同一套列表/排队/进度/待下载逻辑
+- 修复特定网络/热点环境下搜索报「Z-Library 返回了无法解析的内容」的问题
 
 ### v2.1
 

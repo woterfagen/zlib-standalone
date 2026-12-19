@@ -39,6 +39,7 @@ $common = @(
     "--name", "ZlibStandalone",
     "--icon", $ico,
     "--add-data", "$png;.",
+    "--hidden-import", "zl_browser",
     "--workpath", "build_dir",
     "--specpath", "build_dir"
 )

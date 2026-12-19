@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import os
 import re
 import socket
@@ -35,6 +36,8 @@ try:
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 except Exception:  # pragma: no cover
     pass
+
+logger = logging.getLogger("zlib-app")
 
 EP_LOGIN = "/eapi/user/login"
 EP_PROFILE = "/eapi/user/profile"
@@ -345,6 +348,15 @@ class ZlibClient:
             raise ZlibError("network_error",
                             f"服务器瞬时故障（HTTP {resp.status_code}，已重试 2 次），"
                             f"稍后重试即可", text[:200])
+        if resp.status_code == 429:
+            # 服务端限流（实测响应体为空，只能按状态码判）
+            ra = getattr(resp, "headers", {}).get("Retry-After") or ""
+            raise ZlibError(
+                "rate_limited",
+                "当前 IP 被 Z-Library 限流（HTTP 429），搜索/登录端点暂时不可用；"
+                "稍后重试，或换网络 / 配一个代理节点" + (f"（Retry-After={ra}）" if ra else ""),
+                f"HTTP 429 body={text[:200]!r}",
+            )
         if _is_cf_challenge(text, getattr(resp, "headers", None)):
             raise ZlibError(
                 "challenge",
@@ -424,12 +436,35 @@ class ZlibClient:
                         "缺少凭据：需邮箱+密码，或 remix_userid + remix_userkey")
 
     def refresh_status(self) -> dict:
-        """重新拉 profile，拿到服务器侧最新的今日用量。"""
+        """重新拉 profile，拿到服务器侧最新的今日用量。
+        eAPI 被限流/挑战/断面时，改用本机浏览器会话（带同一套 Cookie）查 profile。"""
         if not (self.account.remix_userid and self.account.remix_userkey):
             raise ZlibError("auth_failed", "尚未登录，无法刷新额度")
-        resp = self.request_json("GET", EP_PROFILE, account=self.account)
-        self._apply_login_response(resp)
-        return self.get_status()
+        try:
+            resp = self.request_json("GET", EP_PROFILE, account=self.account)
+            self._apply_login_response(resp)
+            return self.get_status()
+        except ZlibError as e:
+            if e.category not in ("network_error", "challenge", "rate_limited", "api_error"):
+                raise
+            try:
+                payload = self._browser_profile(self.domain)
+            except Exception as be:
+                raise ZlibError(e.category,
+                                f"{e.message}；浏览器查额度也未成功：{be}", e.detail)
+            self._apply_login_response(payload)
+            host = str(payload.get("_browser_host") or "")
+            if host:
+                self.domain = host
+                self.account.domain = host
+            logger.info("额度刷新改用浏览器会话（%s）", host or self.domain)
+            return self.get_status()
+
+    def _browser_profile(self, host: str = "") -> dict:
+        """经本机浏览器页面上下文 GET /eapi/user/profile（带 cf_clearance/remix Cookie）。"""
+        import zl_browser
+        zl_browser.set_credentials(self.account.remix_userid, self.account.remix_userkey)
+        return zl_browser.browser_profile(host or "")
 
     # ---------- 搜索 ---------- #
     def search(
@@ -456,11 +491,50 @@ class ZlibClient:
         if year_to:
             data["yearTo"] = year_to
         # 500 条结果响应体很大，实测要 20~40 秒，单独放宽超时
-        resp = self.request_json("POST", EP_SEARCH, data=data, timeout=max(self.timeout, 90.0))
-        if not resp.get("success"):
-            raise ZlibError("api_error", "搜索失败",
-                            json.dumps(resp, ensure_ascii=False)[:200])
+        try:
+            resp = self.request_json("POST", EP_SEARCH, data=data,
+                                     timeout=max(self.timeout, 90.0))
+            if not resp.get("success"):
+                raise ZlibError("api_error", "搜索失败",
+                                json.dumps(resp, ensure_ascii=False)[:200])
+        except ZlibError as e:
+            # eAPI 搜索被限流/拒绝/返回非 JSON（HTTP 429、502、挑战页…）时，
+            # 回退到本机 Chrome/Edge 打开网页版搜索结果页（真实浏览器能通过挑战）。
+            if e.category in ("rate_limited", "api_error", "challenge", "network_error"):
+                try:
+                    return self._search_via_browser(
+                        message, limit=limit, language=language, extension=extension,
+                        year_from=year_from, year_to=year_to)
+                except Exception as be:
+                    raise ZlibError(
+                        e.category,
+                        f"{e.message}；浏览器网页搜索也未成功：{be}",
+                        e.detail)
+            raise
         books = resp.get("books") or []
+        for b in books:
+            try:
+                self.book_cache[int(b["id"])] = b
+            except (KeyError, TypeError, ValueError):
+                continue
+        return books
+
+    def _search_via_browser(
+        self,
+        message: str,
+        limit: int = 10,
+        language: str = "",
+        extension: str = "",
+        year_from: str = "",
+        year_to: str = "",
+    ) -> list[dict]:
+        """eAPI 搜索受限时的回退：用本机浏览器打开 Z-Library 网页版搜索结果页。"""
+        import zl_browser
+
+        zl_browser.set_credentials(self.account.remix_userid, self.account.remix_userkey)
+        books = zl_browser.search_books(
+            message, limit=limit, language=language, extension=extension,
+            year_from=year_from, year_to=year_to)
         for b in books:
             try:
                 self.book_cache[int(b["id"])] = b
@@ -514,6 +588,10 @@ class ZlibClient:
         if not self.account.logged_in:
             self.login()
         ensure_writable_dir(save_dir)
+        if book.get("_via_browser"):
+            # 这条结果来自网页搜索：它的 hash 与 eAPI 口径对不上，/file 直链接不出来，
+            # 改由本机浏览器打开详情页→原生下载（/dl/<token>）。
+            return self._download_via_browser(book, save_dir, progress=progress, cancel=cancel)
         # 取直链：镜像偶发 502/限流，重试几次（并发下载时更容易撞上）
         last_err: Optional[ZlibError] = None
         url = filename = ext = ""
@@ -600,6 +678,35 @@ class ZlibClient:
             "size_bytes": done,
             "size": f"{done / 1024 / 1024:.1f} MB",
             "seconds": round(time.time() - t0, 1),
+            "downloads_today": self.account.downloads_today,
+            "downloads_left": self.account.downloads_left,
+            "book": {
+                "id": book.get("id"),
+                "title": book.get("title"),
+                "author": book.get("author"),
+            },
+        }
+
+    def _download_via_browser(self, book: dict, save_dir: str, progress=None,
+                              cancel=None) -> dict:
+        """用本机浏览器原生下载一条网页搜索结果（详见 zl_browser.download_book）。"""
+        import zl_browser
+        zl_browser.set_credentials(self.account.remix_userid, self.account.remix_userkey)
+        try:
+            info = zl_browser.download_book(book, save_dir, progress=progress, cancel=cancel)
+        except zl_browser.DownloadCancelled:
+            raise ZlibError("aborted", "已停止（未完成的文件已删除）")
+        except zl_browser.BrowserSearchError as e:
+            raise ZlibError("api_error", f"浏览器下载失败：{e}")
+        self.account.downloads_today += 1
+        size = int(info.get("size_bytes") or 0)
+        logger.info("浏览器下载完成：%s（%s）", info.get("filename"), info.get("seconds"))
+        return {
+            "path": info["path"],
+            "filename": info["filename"],
+            "size_bytes": size,
+            "size": f"{size / 1024 / 1024:.1f} MB",
+            "seconds": info.get("seconds", 0),
             "downloads_today": self.account.downloads_today,
             "downloads_left": self.account.downloads_left,
             "book": {
@@ -779,13 +886,67 @@ def connect(
         except ZlibError as e:
             client.close()
             last_error = e
-            if e.category in ("auth_failed", "rate_limited"):
+            if e.category == "auth_failed":
                 raise
+            if e.category == "rate_limited":
+                say(f"域名 {cand} 登录端点被限流，后续改用浏览器会话")
+                reasons.append(f"{cand}: 登录端点限流")
+                continue
             if e.category == "challenge":
                 challenged.append(cand)
             say(f"域名 {cand} 不可用：{e.message}")
             reasons.append(f"{cand}: {e.message}")
             continue
+
+    # 所有 eAPI 路径都不通/受限（挑战、限流、返回非 JSON、断网）：改用本机浏览器的
+    # 网页会话登录——remix 凭证走页面内 profile；只有邮箱密码时在页面里请求登录接口。
+    browser_error = ""
+    if remix_userid and remix_userkey:
+        try:
+            say("eAPI 不可用，改用浏览器会话（remix 凭证）...")
+            import zl_browser
+            zl_browser.set_credentials(remix_userid, remix_userkey)
+            payload = zl_browser.browser_profile()
+            host = str(payload.get("_browser_host") or "en.librella.tw")
+            client = ZlibClient(remix_userid=remix_userid, remix_userkey=remix_userkey,
+                                email=email, password=password, domain=host,
+                                proxy=proxy, timeout=timeout, extra_cookies=extra_cookies)
+            client._apply_login_response(payload)
+            client._browser_login = True
+            say(f"浏览器会话登录成功（{host}，今日 {client.account.downloads_today}/"
+                f"{client.account.downloads_limit}）")
+            return client
+        except Exception as be:
+            browser_error = str(be)
+            say(f"浏览器会话（remix）也未成功：{be}")
+    if email and password:
+        try:
+            say("eAPI 不可用，改用浏览器页面登录（邮箱+密码）...")
+            import zl_browser
+            payload = zl_browser.browser_login(email, password)
+            host = str(payload.get("_browser_host") or "en.librella.tw")
+            cookies = payload.get("cookies") or {}
+            rid = str(cookies.get("remix_userid") or "")
+            rkey = str(cookies.get("remix_userkey") or "")
+            if not (rid and rkey):
+                u = payload.get("user") or {}
+                rid = str(u.get("id") or "")
+                rkey = str(u.get("remix_userkey") or "")
+            if not (rid and rkey):
+                raise RuntimeError("浏览器登录成功但未拿到 remix 凭证")
+            client = ZlibClient(remix_userid=rid, remix_userkey=rkey,
+                                email=email, password=password, domain=host,
+                                proxy=proxy, timeout=timeout, extra_cookies=extra_cookies)
+            client._apply_login_response(payload)
+            client._browser_login = True
+            say(f"浏览器登录成功（{host}，今日 {client.account.downloads_today}/"
+                f"{client.account.downloads_limit}）")
+            return client
+        except Exception as be:
+            browser_error = str(be)
+            say(f"浏览器页面登录也未成功：{be}")
+    if browser_error:
+        reasons.append("浏览器会话: " + browser_error)
 
     if challenged:
         raise ZlibError(
