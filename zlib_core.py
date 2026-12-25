@@ -250,12 +250,14 @@ class Account:
     remix_userkey: str = ""
     logged_in: bool = False
     downloads_today: int = 0
-    downloads_limit: int = 10
+    downloads_limit: int = 0       # 0 = 尚未从服务器拿到（不要用假默认值 10 冒充）
     last_error: str = ""
     domain: str = ""
 
     @property
     def downloads_left(self) -> int:
+        if self.downloads_limit <= 0:
+            return 0
         return max(0, self.downloads_limit - self.downloads_today)
 
 
@@ -373,6 +375,47 @@ class ZlibClient:
             raise ZlibError("api_error", "Z-Library 返回了无法解析的内容", text[:200])
 
     # ---------- 登录 ---------- #
+    @staticmethod
+    def _quota_from_user(user: dict):
+        """从 profile/login 的 user 字典里取 (今日已用, 每日上限)。
+
+        返回 None 表示响应里没带这个字段。兼容不同镜像/接口版本的字段名与嵌套位置，
+        并且绝不把缺失值兜底成 10（历史上 10 的硬编码会让 20 次上限的账号也显示 10）。
+        """
+        if not isinstance(user, dict):
+            return None, None
+        containers = [user]
+        for k in ("quota", "limits", "download", "downloads"):
+            v = user.get(k)
+            if isinstance(v, dict):
+                containers.append(v)
+        today = None
+        limit = None
+        for c in containers:
+            if today is None:
+                for k in ("downloads_today", "download_today", "today_downloads",
+                          "daily_downloads_today", "downloads_used"):
+                    v = c.get(k)
+                    if v is not None:
+                        try:
+                            today = int(v)
+                            break
+                        except (TypeError, ValueError):
+                            pass
+            if limit is None:
+                for k in ("downloads_limit", "download_limit", "daily_download_limit",
+                          "daily_limit", "downloads_per_day"):
+                    v = c.get(k)
+                    if v is not None:
+                        try:
+                            n = int(v)
+                            if n > 0:
+                                limit = n
+                                break
+                        except (TypeError, ValueError):
+                            pass
+        return today, limit
+
     def _apply_login_response(self, resp: dict):
         if not resp.get("success"):
             raise ZlibError("auth_failed",
@@ -388,8 +431,11 @@ class ZlibClient:
             jar = self.session.cookies.get_dict()
             acc.remix_userid = jar.get("remix_userid", acc.remix_userid)
             acc.remix_userkey = jar.get("remix_userkey", acc.remix_userkey)
-        acc.downloads_today = int(user.get("downloads_today", acc.downloads_today) or 0)
-        acc.downloads_limit = int(user.get("downloads_limit", acc.downloads_limit) or 10)
+        today, limit = self._quota_from_user(user)
+        if today is not None:
+            acc.downloads_today = max(0, today)
+        if limit is not None:
+            acc.downloads_limit = limit
         acc.logged_in = True
         acc.last_error = ""
         acc.domain = self.domain
@@ -414,6 +460,12 @@ class ZlibClient:
                 )
             raise
         self._apply_login_response(resp)
+        # login 响应里个别镜像不带 downloads_limit；以 profile 为准再拉一次
+        try:
+            prof = self.request_json("GET", EP_PROFILE, account=acc)
+            self._apply_login_response(prof)
+        except ZlibError as e:
+            logger.warning("登录后拉取 profile 失败，沿用登录响应里的额度：%s", e.message)
         return acc
 
     def login_with_remix(self) -> Account:
@@ -880,8 +932,9 @@ def connect(
         )
         try:
             client.login()
+            lim = client.account.downloads_limit
             say(f"域名 {cand} 登录成功（今日 {client.account.downloads_today}/"
-                f"{client.account.downloads_limit}）")
+                f"{lim if lim > 0 else '未知'}）")
             return client
         except ZlibError as e:
             client.close()
@@ -913,8 +966,9 @@ def connect(
                                 proxy=proxy, timeout=timeout, extra_cookies=extra_cookies)
             client._apply_login_response(payload)
             client._browser_login = True
+            lim = client.account.downloads_limit
             say(f"浏览器会话登录成功（{host}，今日 {client.account.downloads_today}/"
-                f"{client.account.downloads_limit}）")
+                f"{lim if lim > 0 else '未知'}）")
             return client
         except Exception as be:
             browser_error = str(be)
@@ -939,8 +993,9 @@ def connect(
                                 proxy=proxy, timeout=timeout, extra_cookies=extra_cookies)
             client._apply_login_response(payload)
             client._browser_login = True
+            lim = client.account.downloads_limit
             say(f"浏览器登录成功（{host}，今日 {client.account.downloads_today}/"
-                f"{client.account.downloads_limit}）")
+                f"{lim if lim > 0 else '未知'}）")
             return client
         except Exception as be:
             browser_error = str(be)

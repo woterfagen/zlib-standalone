@@ -43,7 +43,7 @@ from zlib_core import (
 from scan_window import ScanWindow
 
 APP_NAME = "Z-Library 独立客户端"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 BASE_DIR = (
     os.path.dirname(os.path.abspath(sys.executable))
@@ -807,12 +807,26 @@ class App:
         self._apply_status(st)
 
     def _apply_status(self, st: dict):
-        today, limit = st.get("downloads_today", 0), st.get("downloads_limit", 10)
-        left = st.get("downloads_left", 0)
+        today = int(st.get("downloads_today", 0) or 0)
+        raw_limit = st.get("downloads_limit", 0)
+        try:
+            limit = int(raw_limit or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        if limit <= 0:
+            # 服务器没返回上限时如实显示“未知”，不要假装成 10 本
+            self.pb_quota.configure(maximum=1, value=0)
+            self.lbl_quota.configure(
+                text=f"今日额度：已用 {today} / 未知（服务器未返回上限）"
+                     f"（域名 {st.get('domain', '-')}）",
+                foreground="#b3261e")
+            self.lbl_status.configure(text="额度已更新 · 上限未知")
+            return
+        left = max(0, limit - today)
         over = "（已超限）" if today > limit else ""
         self.pb_quota.configure(maximum=max(1, limit), value=min(today, limit))
         self.lbl_quota.configure(
-            text=f"今日额度：已用 {today} / {limit}{over}，剩余 {left}"
+            text=f"站点额度：已用 {today} / {limit}{over}，剩余 {left}"
                  f"（域名 {st.get('domain', '-')}）",
             foreground="#1a7f37" if left > 0 else "#b3261e")
         self.lbl_status.configure(text=f"额度已更新 · 剩余 {left} 次")
